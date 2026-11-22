@@ -14,11 +14,10 @@ files to a folder of their own, in ``settings["label_format"]`` ("dota" or "yolo
 to RotaLabel, so its files are always rewritten; YOLO-OBB output also gets a classes.txt there.
 Without label_dir the DOTA files go next to the images as described above.
 
-Existing label folders: when a folder without RotaLabel annotations already holds YOLO-OBB or DOTA .txt
-files next to its images (e.g. from an auto-labeler), those files are loaded on open and are treated as
-read-only source data; edits go to ``<folder>/rotalabel_labels/`` in the same format
-(YOLO-OBB: ``cls x1 y1 ... x4 y4`` normalized, class ids kept, names from classes.txt;
-DOTA: ``x1 y1 ... x4 y4 classname difficult`` in pixels). Format and folder can be changed later.
+Existing label folders: when a folder without RotaLabel annotations holds .txt or .json label files
+(e.g. YOLO, YOLO-OBB, YOLO-Seg, DOTA, LabelMe, COCO, COCO-OBB, CreateML, Label Studio, VIA,
+Supervisely, or custom JSON/TXT), those files are loaded on open, adapted to RotaLabel's internal
+representation and sidecar format (YOLO-OBB if pure YOLO-OBB, otherwise DOTA), and saved in-place.
 
 Folders labeled before the rename use <folder>/bboxer_project/; that folder keeps being
 used as-is (not moved), so existing annotations and exported data.yaml paths stay valid.
@@ -121,60 +120,31 @@ class Project:
                 except (ValueError, KeyError):
                     pass
         if "label_format" not in p.settings and not p.annotations:
-            fmt = p._detect_label_files()
+            from . import importers
+            fmt = importers.detect_folder_labels(p, p.root)
             if fmt:
                 p._adopt_label_files(fmt)
+        else:
+            from . import importers
+            missing = [n for n in p.images if n not in p.annotations]
+            if missing:
+                upd, boxes = importers.import_missing_labels(p, p.root, missing)
+                if upd:
+                    p.auto_imported = (upd, boxes)
         if not p.classes:
             p.classes.append(ClassDef("object", default_color(0)))
             p.save_meta()
         p.sync_label_files()  # backfill / refresh the side files
         return p
 
-    # ------------------------------------------------------------------ YOLO-OBB folders
-    def _foreign_label_lines(self, name: str) -> list[list[str]] | None:
-        """Token lines of the .txt next to an image, or None if missing / written by us as DOTA."""
-        f = self._label_path(self.root, name)
-        if not f.exists():
-            return None
-        try:
-            lines = [l.split() for l in f.read_text(encoding="utf-8", errors="ignore").splitlines()]
-        except OSError:
-            return None
-        if lines and lines[0] == [SIDECAR_HEADER]:
-            return None
-        return [t for t in lines if t]
-
+    # ------------------------------------------------------------------ external .txt / .json folders
     def _detect_label_files(self) -> str | None:
-        """Format of the foreign .txt files next to the images: YOLO_OBB, DOTA or None.
-        Decided by the first image whose file has box lines that all match one format."""
-        def nums(ts):
-            try:
-                [float(v) for v in ts]
-            except ValueError:
-                return False
-            return True
-
-        def is_yolo_obb(t):   # cls x1 y1 ... x4 y4 (normalized)
-            return len(t) == 9 and nums(t)
-
-        def is_dota(t):       # x1 y1 ... x4 y4 classname [difficult] (pixels)
-            return len(t) in (9, 10) and nums(t[:8]) and not nums(t[8:9])
-
-        for name in self.images:
-            lines = self._foreign_label_lines(name)
-            if not lines:
-                continue
-            lines = [t for t in lines if not t[0].startswith(("imagesource", "gsd"))]   # DOTA headers
-            if not lines:
-                continue
-            if all(is_yolo_obb(t) for t in lines):
-                return YOLO_OBB
-            if all(is_dota(t) for t in lines):
-                return DOTA
-        return None
+        """Detect external .txt / .json label format in the image folder."""
+        from . import importers
+        return importers.detect_folder_labels(self, self.root)
 
     def _adopt_label_files(self, fmt: str) -> None:
-        """Load the YOLO-OBB / DOTA files next to the images and save future edits back in-place."""
+        """Load external .txt / .json label files in the folder and save future edits back in-place."""
         from . import importers  # local import: importers imports this module's siblings
         names = importers._read_names(self.root)
         default_only = [c.name for c in self.classes] in ([], ["object"])

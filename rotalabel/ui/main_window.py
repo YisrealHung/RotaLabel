@@ -195,7 +195,7 @@ class MainWindow(QMainWindow):
         self.addActions([self.a_undo, self.a_redo])
         self.a_version = self._act("產生資料集", self.open_version_dialog, "Ctrl+E",
                                    tip="產生資料集版本：切分、擴增、匯出", icon="layers")
-        self.a_import = self._act("匯入標註 (YOLO / YOLO-OBB / DOTA)…", self.import_labels, icon="import")
+        self.a_import = self._act("匯入標註 (.txt / .json)…", self.import_labels, icon="import")
         self.a_label_out = self._act("標註輸出設定…", self.edit_label_output,
                                      tip="修改後的標註要寫到哪個資料夾、用什麼格式")
         self.a_theme = self._act("切換深色 / 淺色主題", self.toggle_theme, icon="theme")
@@ -336,9 +336,7 @@ class MainWindow(QMainWindow):
         n_img, n_box = self.project.auto_imported
         if n_img:
             self.statusBar().showMessage(
-                f"已載入資料夾內的 {LABEL_FORMATS.get(self.project.label_format, '')} 標註："
-                f"{n_img} 張圖片、{n_box} 個框（原檔不會被修改）；"
-                f"修改後的標註存到 {self._output_text()}", 15000)
+                f"已載入資料夾內的標註：{n_img} 張圖片、{n_box} 個框（{self._output_text()}）", 15000)
         self.canvas.classes = self.project.classes
         self.class_panel.set_project(self.project)
         self.image_list.blockSignals(True)
@@ -575,7 +573,7 @@ class MainWindow(QMainWindow):
     def import_labels(self):
         if not self.project:
             return
-        d = QFileDialog.getExistingDirectory(self, "選擇標註資料夾（.txt，檔名需與圖片相同）",
+        d = QFileDialog.getExistingDirectory(self, "選擇標註資料夾（支援 .txt / .json 標註檔）",
                                              str(self.project.root))
         if not d:
             return

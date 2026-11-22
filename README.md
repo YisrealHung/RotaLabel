@@ -161,29 +161,19 @@ coco_obb/
 
 ## 匯入既有標註
 
-**檔案 → 匯入標註**，選擇放 `.txt` 標註檔的資料夾（檔名需與圖片相同）。
+**檔案 → 匯入標註 (.txt / .json)…**，選擇放 `.txt` 或 `.json` 標註檔的資料夾。
 
-- 自動辨識 YOLO、YOLO-OBB、DOTA 格式
-- 若資料夾內有 `classes.txt` 或 `data.yaml`，會使用其中的類別名稱
+- 自動辨識並轉成適合的格式：
+  - `.txt`：YOLO（BBox / 含置信度 / 6 欄旋轉框）、YOLO-OBB（含或不含置信度）、YOLO-Seg 多邊形、DOTA（含或不含檔頭、逗號或空白分隔）、文字類別 + 座標、KITTI 等
+  - `.json`：LabelMe / X-AnyLabeling、COCO / COCO-OBB、CreateML、Label Studio、VIA、Supervisely、RotaLabel 原生標註或一般通用 JSON
+- 若資料夾內有 `classes.txt`、`data.yaml`、`predefined_classes.txt` 或 `obj.names`，會使用其中的類別名稱
 - 可選擇取代或附加到現有標註
 
-### 直接開啟已標好 YOLO-OBB / DOTA 的資料夾（補標 / 修正）
+### 直接開啟已含有 `.txt` / `.json` 標註的資料夾（補標 / 修正）
 
-適合先用自動標註（例如 SAM3）產生 `.txt`，再人工補標：
-
-1. 圖片與同檔名的 `.txt` 放在同一個資料夾。支援兩種格式，開啟時自動判斷：
-   - **YOLO-OBB**：`cls x1 y1 x2 y2 x3 y3 x4 y4`（正規化），類別名稱放在 `classes.txt`（一行一個，第 N 行 = 類別 N）。
-   - **DOTA**：`x1 y1 x2 y2 x3 y3 x4 y4 類別名稱 difficult`（像素）；可有 `imagesource:` / `gsd:` 檔頭。有 `classes.txt` 時依它排列類別順序。
-2. 用 **開啟資料夾** 開啟它。若資料夾還沒有 RotaLabel 標註，會自動載入所有標註。四個點不是正好長方形時，會轉成剛好包住它的最小旋轉矩形。
-3. 照常新增 / 刪除 / 調整框。修改後的標註 **以相同格式寫到另一個資料夾** `<圖片資料夾>/rotalabel_labels/`（YOLO-OBB 另附 `classes.txt`），**圖片旁的原始 `.txt` 不會被修改**。視窗標題會顯示目前的輸出格式與資料夾。
-
-```
-<圖片資料夾>/
-├── 001.jpg, 001.txt, classes.txt   # 自動標註的原始結果（唯讀）
-└── rotalabel_labels/
-    ├── 001.txt                      # 修改後的標註
-    └── classes.txt
-```
+1. 將圖片與對應的 `.txt` 或 `.json`（單圖標註或資料集級 JSON 如 COCO / CreateML / Label Studio / VIA）放在同一個資料夾。
+2. 用 **開啟資料夾** 開啟它。若資料夾還沒有 RotaLabel 標註（或先前開啟時尚未支援該格式而顯示尚未標註），會自動載入所有可辨識的 `.txt` / `.json` 標註並調整成 RotaLabel 格式（純 YOLO-OBB 保留為 YOLO-OBB，其餘格式自動轉為 DOTA 格式；非方正四邊形或多邊形會擬合為最小旋轉矩形）。
+3. 照常新增 / 刪除 / 調整框；若在資料夾中新增圖片與 `.txt`/`.json` 標註檔，重新開啟資料夾也會自動補載入尚未標註的圖片。修改後的標註會寫入 `rotalabel_project/` 並同步輸出對應格式的側邊 `.txt` 檔。視窗標題會顯示目前的輸出格式與資料夾。
 
 ### 標註輸出設定（檔案 → 標註輸出設定…）
 
