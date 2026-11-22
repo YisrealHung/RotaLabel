@@ -220,8 +220,23 @@ impl Project {
         }
 
         if !p.settings.contains_key("label_format") && p.annotations.is_empty() {
-            if let Some(fmt) = p.detect_label_files() {
+            let root_clone = p.root.clone();
+            if let Some(fmt) = importers::detect_folder_labels(&p, &root_clone) {
                 p.adopt_label_files(fmt);
+            }
+        } else {
+            let missing: Vec<String> = p
+                .images
+                .iter()
+                .filter(|n| !p.annotations.contains_key(*n))
+                .cloned()
+                .collect();
+            if !missing.is_empty() {
+                let root_clone = p.root.clone();
+                let (upd, boxes) = importers::import_missing_labels(&mut p, &root_clone, &missing);
+                if upd > 0 {
+                    p.auto_imported = (upd, boxes);
+                }
             }
         }
         if p.classes.is_empty() {
@@ -278,49 +293,6 @@ impl Project {
             .insert("label_dir".to_string(), Value::String(val));
         self.save_meta();
         Ok(self.sync_label_files())
-    }
-
-    fn foreign_label_lines(&self, name: &str) -> Option<Vec<Vec<String>>> {
-        let f = self.label_path(&self.root, name);
-        if !f.exists() {
-            return None;
-        }
-        let text = std::fs::read_to_string(&f).ok()?;
-        let lines: Vec<Vec<String>> = text
-            .lines()
-            .map(|l| l.split_whitespace().map(|t| t.to_string()).collect::<Vec<_>>())
-            .collect();
-        if let Some(first) = lines.first() {
-            if first.len() == 1 && first[0] == SIDECAR_HEADER {
-                return None;
-            }
-        }
-        Some(lines.into_iter().filter(|t| !t.is_empty()).collect())
-    }
-
-    fn detect_label_files(&self) -> Option<&'static str> {
-        let is_nums = |ts: &[String]| ts.iter().all(|v| v.parse::<f64>().is_ok());
-        for name in &self.images {
-            let Some(lines) = self.foreign_label_lines(name) else {
-                continue;
-            };
-            let lines: Vec<Vec<String>> = lines
-                .into_iter()
-                .filter(|t| !t[0].starts_with("imagesource") && !t[0].starts_with("gsd"))
-                .collect();
-            if lines.is_empty() {
-                continue;
-            }
-            if lines.iter().all(|t| t.len() == 9 && is_nums(t)) {
-                return Some(YOLO_OBB);
-            }
-            if lines.iter().all(|t| {
-                (t.len() == 9 || t.len() == 10) && is_nums(&t[..8]) && t[8].parse::<f64>().is_err()
-            }) {
-                return Some(DOTA);
-            }
-        }
-        None
     }
 
     fn adopt_label_files(&mut self, fmt: &str) {

@@ -63,6 +63,7 @@ cargo test
 
 ## 檔案位置與標註儲存
 
+- 開啟圖片資料夾或使用 **檔案 → 匯入標註 (.txt / .json)…** 時，會自動辨識資料夾內既有的 `.txt`（YOLO、YOLO-OBB、YOLO-Seg 多邊形、DOTA、文字類別 + 座標、KITTI 等）與 `.json`（LabelMe / X-AnyLabeling、COCO / COCO-OBB、CreateML、Label Studio、VIA、Supervisely、RotaLabel 原生或通用 JSON）標註檔並調整成適合格式（純 YOLO-OBB 保留為 YOLO-OBB，其餘轉為 DOTA；非水平矩形或多邊形會擬合為最小旋轉矩形）。新增圖片與標註檔後重新開啟資料夾也會自動補載入。
 - 在軟體中修改標註後，會依「**從哪裡讀就寫回哪裡**」直接覆蓋原標註檔（同資料夾直接覆寫圖片旁的 `.txt`，由外部資料夾匯入則直接覆寫原匯入資料夾內的 `.txt`）。
 - 專案設定與擴增資料集存放在 `<圖片資料夾>/rotalabel_project/`：
   - `project.json`：類別定義與設定

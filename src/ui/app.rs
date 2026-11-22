@@ -529,7 +529,7 @@ impl RotaLabelApp {
             return;
         };
         if let Some(dir) = rfd::FileDialog::new()
-            .set_title("選擇標註資料夾（.txt，檔名需與圖片相同）")
+            .set_title("選擇標註資料夾（支援 .txt / .json 標註檔）")
             .set_directory(&p.root)
             .pick_folder()
         {
@@ -556,7 +556,7 @@ impl RotaLabelApp {
                     if ui
                         .add_enabled(
                             self.project.is_some(),
-                            egui::Button::new("匯入標註 (YOLO / YOLO-OBB / DOTA)…"),
+                            egui::Button::new("匯入標註 (.txt / .json)…"),
                         )
                         .clicked()
                     {
