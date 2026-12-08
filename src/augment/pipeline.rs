@@ -2,7 +2,7 @@ use image::RgbImage;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 
-use crate::augment::geometric::sample_geometric;
+use crate::augment::geometric::{sample_geometric, scale_xy};
 use crate::augment::photometric::apply_photometric;
 use crate::geometry::{self, Mat3};
 use crate::model::{Annotation, BoxKind};
@@ -21,6 +21,8 @@ pub struct AugConfig {
     pub translate_x: f64,
     pub translate_y: f64,
     pub translate_allow_out: bool,
+    /// Class ids whose boxes skip every geometric augmentation (e.g. full-frame status boxes).
+    pub geo_exclude_classes: Vec<usize>,
     // photometric
     pub brightness: f64,
     pub exposure: f64,
@@ -261,8 +263,14 @@ pub fn augment<R: Rng>(
 ) -> (RgbImage, Vec<Annotation>) {
     let pre_m = pre.copied().unwrap_or_else(Mat3::identity);
     let (pw, ph) = size.unwrap_or_else(|| (img.width(), img.height()));
-    let all_pts: Vec<[f64; 2]> = if !anns.is_empty() {
-        let raw_pts: Vec<[f64; 2]> = anns.iter().flat_map(|a| a.corners()).collect();
+    let excluded = |a: &Annotation| cfg.geo_exclude_classes.contains(&a.cls);
+    // Excluded boxes must not limit the in-bounds translation range of the others.
+    let raw_pts: Vec<[f64; 2]> = anns
+        .iter()
+        .filter(|a| !excluded(a))
+        .flat_map(|a| a.corners())
+        .collect();
+    let all_pts: Vec<[f64; 2]> = if !raw_pts.is_empty() {
         pre_m.transform_points(&raw_pts)
     } else {
         Vec::new()
@@ -270,12 +278,20 @@ pub fn augment<R: Rng>(
     let pts_opt = (!all_pts.is_empty()).then_some(all_pts.as_slice());
     let (g, ow, oh) = sample_geometric(cfg, pw, ph, rng, pts_opt);
     let m = g.mul(&pre_m);
+    // Excluded boxes keep their preprocessed position, rescaled if rot90 swapped the output size.
+    let m_excl = scale_xy(ow as f64 / pw.max(1) as f64, oh as f64 / ph.max(1) as f64).mul(&pre_m);
     let out = warp(img, &m, ow, oh);
     let out = if cfg.any_photometric_enabled() {
         apply_photometric(&out, cfg, rng)
     } else {
         out
     };
-    let out_anns = transform_annotations(anns, &m, ow, oh, min_visibility);
+    let out_anns = anns
+        .iter()
+        .filter_map(|a| {
+            let mm = if excluded(a) { &m_excl } else { &m };
+            transform_annotation(a, mm, ow, oh, min_visibility)
+        })
+        .collect();
     (out, out_anns)
 }

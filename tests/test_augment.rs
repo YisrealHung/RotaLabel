@@ -200,3 +200,60 @@ fn test_allow_out_alone_is_not_an_augmentation() {
     };
     assert!(cfg2.any_enabled());
 }
+
+fn full_frame_and_small() -> Vec<Annotation> {
+    vec![
+        Annotation::new(0, 100.0, 50.0, 200.0, 100.0, 0.0, BoxKind::Obb),
+        Annotation::new(1, 60.0, 50.0, 20.0, 20.0, 0.0, BoxKind::Bbox),
+    ]
+}
+
+#[test]
+fn test_geo_exclude_keeps_full_frame_and_frees_translation() {
+    let img = RgbImage::from_pixel(200, 100, Rgb([90, 90, 90]));
+    let anns = full_frame_and_small();
+    let cfg = AugConfig {
+        translate_x: 40.0,
+        translate_y: 20.0,
+        geo_exclude_classes: vec![0],
+        ..Default::default()
+    };
+    let mut moved = false;
+    for seed in 0..20u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (_, out) = augment(&img, &anns, &cfg, &mut rng, None, 0.0, None);
+        assert_eq!(out.len(), 2);
+        let full = &out[0];
+        assert_eq!(full.cls, 0);
+        assert!((full.cx - 100.0).abs() < 1e-6 && (full.cy - 50.0).abs() < 1e-6);
+        assert!((full.w - 200.0).abs() < 1e-6 && (full.h - 100.0).abs() < 1e-6);
+        let small = &out[1];
+        assert_eq!(small.cls, 1);
+        if (small.cx - 60.0).abs() > 1.0 || (small.cy - 50.0).abs() > 1.0 {
+            moved = true;
+        }
+    }
+    assert!(moved, "small box never translated");
+}
+
+#[test]
+fn test_geo_exclude_skips_all_geometric() {
+    let img = RgbImage::from_pixel(200, 100, Rgb([90, 90, 90]));
+    let anns = full_frame_and_small();
+    let cfg = AugConfig {
+        flip_h: true,
+        flip_v: true,
+        rot90: true,
+        rotate: 20.0,
+        scale: 20.0,
+        geo_exclude_classes: vec![0],
+        ..Default::default()
+    };
+    for seed in 0..20u64 {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let (out_img, out) = augment(&img, &anns, &cfg, &mut rng, None, 0.0, None);
+        let (ow, oh) = (out_img.width() as f64, out_img.height() as f64);
+        let full = out.iter().find(|a| a.cls == 0).expect("full-frame box kept");
+        same_rect(full, &[[0.0, 0.0], [ow, 0.0], [ow, oh], [0.0, oh]], 1e-3);
+    }
+}

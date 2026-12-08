@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -129,6 +129,7 @@ pub struct VersionDialog {
     flip_v: bool,
     rot90: bool,
     translate_allow_out: bool,
+    geo_exclude: BTreeSet<usize>,
     geo_params: BTreeMap<&'static str, ParamRow>,
     photo_params: BTreeMap<&'static str, ParamRow>,
     multiplier: usize,
@@ -228,6 +229,7 @@ impl VersionDialog {
             flip_v: vcfg.aug.flip_v,
             rot90: vcfg.aug.rot90,
             translate_allow_out: vcfg.aug.translate_allow_out,
+            geo_exclude: vcfg.aug.geo_exclude_classes.iter().copied().collect(),
             geo_params,
             photo_params,
             multiplier: vcfg.multiplier.clamp(1, MAX_MULTIPLIER),
@@ -285,6 +287,7 @@ impl VersionDialog {
             translate_x: self.geo_params["translate_x"].effective(),
             translate_y: self.geo_params["translate_y"].effective(),
             translate_allow_out: self.translate_allow_out,
+            geo_exclude_classes: self.geo_exclude.iter().copied().collect(),
             ..Default::default()
         };
         for (k, row) in &self.photo_params {
@@ -696,7 +699,7 @@ impl VersionDialog {
                                 .show(ui, |ui| {
                                     ui.add_enabled_ui(!running, |ui| {
                                         if self.tab == TabKind::Normal {
-                                            changed |= self.ui_normal_tab(ui, pal);
+                                            changed |= self.ui_normal_tab(ui, pal, project);
                                         } else {
                                             changed |= self.ui_mosaic_tab(ui, pal);
                                         }
@@ -892,7 +895,7 @@ impl VersionDialog {
         keep_open
     }
 
-    fn ui_normal_tab(&mut self, ui: &mut egui::Ui, pal: &Palette) -> bool {
+    fn ui_normal_tab(&mut self, ui: &mut egui::Ui, pal: &Palette, project: &Project) -> bool {
         let mut changed = false;
 
         ui.group(|ui| {
@@ -1013,6 +1016,36 @@ impl VersionDialog {
                     .small()
                     .color(pal.muted),
             );
+            if !project.classes.is_empty() {
+                ui.add_space(4.0);
+                ui.label("套用幾何擴增的類別");
+                ui.horizontal_wrapped(|ui| {
+                    for (i, c) in project.classes.iter().enumerate() {
+                        let col = if c.color.is_empty() {
+                            parse_hex_color(&default_color(i))
+                        } else {
+                            parse_hex_color(&c.color)
+                        };
+                        let (r, _) = ui.allocate_exact_size(Vec2::splat(10.0), egui::Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(2), col);
+                        let mut on = !self.geo_exclude.contains(&i);
+                        if ui.checkbox(&mut on, c.name.as_str()).changed() {
+                            if on {
+                                self.geo_exclude.remove(&i);
+                            } else {
+                                self.geo_exclude.insert(i);
+                            }
+                            changed = true;
+                        }
+                        ui.add_space(6.0);
+                    }
+                });
+                ui.label(
+                    egui::RichText::new("取消勾選的類別不做翻轉 / 旋轉 / 縮放 / 裁切 / 平移，維持原位（例如全畫面狀態框），也不會限制其他框的平移範圍。")
+                        .small()
+                        .color(pal.muted),
+                );
+            }
         });
 
         ui.add_space(4.0);
