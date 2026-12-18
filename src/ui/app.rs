@@ -7,7 +7,7 @@ use egui::{
 
 use crate::imageio;
 use crate::importers;
-use crate::model::BoxKind;
+use crate::model::{BoxKind, ClassDef, ImageAnnotations};
 use crate::project_io::{clean_path, Project, LABEL_FORMATS};
 use crate::ui::canvas::{render_canvas, CanvasState, LabelMode, ToolMode};
 use crate::ui::fonts::install_cjk_fonts;
@@ -41,7 +41,26 @@ enum ClassModal {
     Add { text: String, err: Option<String> },
     Rename { idx: usize, text: String, err: Option<String> },
     Recolor { idx: usize, color: Color32 },
-    DeleteConfirm { idx: usize },
+    DeleteConfirm {
+        idx: usize,
+        /// Boxes / images in the whole dataset that use this class.
+        n_boxes: usize,
+        n_imgs: usize,
+        /// What the user typed; must equal the class name when n_boxes > 0.
+        typed: String,
+        /// First frame: move keyboard focus into the dialog.
+        init: bool,
+    },
+    /// Shown after a class deletion; offers to undo it.
+    Deleted { name: String, removed: usize },
+}
+
+/// Everything needed to undo the last class deletion.
+struct ClassUndo {
+    idx: usize,
+    classes: Vec<ClassDef>,
+    annotations: HashMap<String, ImageAnnotations>,
+    current_class: usize,
 }
 
 struct ImportModal {
@@ -71,6 +90,7 @@ pub struct RotaLabelApp {
     version_dialog: Option<VersionDialog>,
     show_help: bool,
     info_dialog: Option<(String, String)>,
+    class_undo: Option<ClassUndo>,
 }
 
 impl RotaLabelApp {
@@ -101,6 +121,7 @@ impl RotaLabelApp {
             version_dialog: None,
             show_help: false,
             info_dialog: None,
+            class_undo: None,
         };
 
         if let Some(dir) = initial_folder {
@@ -1307,7 +1328,20 @@ impl RotaLabelApp {
                     self.info_dialog =
                         Some(("刪除類別".to_string(), "至少需保留一個類別".to_string()));
                 } else {
-                    self.class_modal = Some(ClassModal::DeleteConfirm { idx });
+                    let (n_boxes, n_imgs) = p.class_usage(idx);
+                    // Drop focus from the panel button so a stray Enter/Space can't re-trigger it.
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    self.class_modal = Some(ClassModal::DeleteConfirm {
+                        idx,
+                        n_boxes,
+                        n_imgs,
+                        typed: String::new(),
+                        init: true,
+                    });
                 }
             }
         }
@@ -1384,6 +1418,7 @@ impl RotaLabelApp {
         // Class modal
         if let Some(mut modal) = self.class_modal.take() {
             let mut keep = true;
+            let mut next_modal: Option<ClassModal> = None;
             match &mut modal {
                 ClassModal::Add { text, err } => {
                     egui::Window::new("新增類別")
@@ -1489,53 +1524,146 @@ impl RotaLabelApp {
                             });
                         });
                 }
-                ClassModal::DeleteConfirm { idx } => {
+                ClassModal::DeleteConfirm {
+                    idx,
+                    n_boxes,
+                    n_imgs,
+                    typed,
+                    init,
+                } => {
+                    let idx = *idx;
                     let cname = self
                         .project
                         .as_ref()
-                        .and_then(|p| p.classes.get(*idx))
+                        .and_then(|p| p.classes.get(idx))
                         .map(|c| c.name.clone())
                         .unwrap_or_default();
+                    let need_typing = *n_boxes > 0;
+                    let first = std::mem::take(init);
+                    let warn = self.pal.warn;
+                    let muted = self.pal.muted;
                     let mut do_delete = false;
-                    egui::Window::new("刪除類別")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                        .show(ctx, |ui| {
-                            ui.label(format!(
-                                "刪除類別「{cname}」會一併刪除所有圖片中此類別的框，且無法復原。確定嗎？"
-                            ));
-                            ui.horizontal(|ui| {
-                                if ui.button("確定刪除").clicked() {
-                                    do_delete = true;
-                                    keep = false;
+                    // Modal: blocks the rest of the UI; Esc or a click outside cancels.
+                    let resp = egui::Modal::new(egui::Id::new("delete_class_modal")).show(
+                        ctx,
+                        |ui| {
+                            ui.set_max_width(400.0);
+                            ui.heading("刪除類別");
+                            ui.add_space(6.0);
+                            if need_typing {
+                                ui.label(format!(
+                                    "類別「{cname}」目前在 {n_imgs} 張圖片中共有 {n_boxes} 個框，刪除後這些框會一併移除。"
+                                ));
+                                ui.add_space(6.0);
+                                ui.label("請輸入類別名稱以確認：");
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(typed)
+                                        .hint_text(cname.as_str())
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if first {
+                                    te.request_focus();
                                 }
-                                if ui.button("取消").clicked()
-                                    || ui.input(|i| i.key_pressed(Key::Escape))
-                                {
-                                    keep = false;
+                            } else {
+                                ui.label(format!("類別「{cname}」目前沒有任何框。確定要刪除嗎？"));
+                            }
+                            ui.add_space(10.0);
+                            let can_delete = !need_typing || typed.trim() == cname;
+                            let mut cancel = false;
+                            ui.horizontal(|ui| {
+                                let c = ui.button("取消");
+                                if first && !need_typing {
+                                    // Enter / Space on the default focus = cancel, never delete.
+                                    c.request_focus();
+                                }
+                                if c.clicked() {
+                                    cancel = true;
+                                }
+                                ui.add_space(16.0);
+                                let del = egui::Button::new(RichText::new("刪除").color(
+                                    if can_delete { Color32::WHITE } else { muted },
+                                ))
+                                .fill(if can_delete {
+                                    warn
+                                } else {
+                                    ui.visuals().widgets.inactive.weak_bg_fill
+                                });
+                                if ui.add_enabled(can_delete, del).clicked() {
+                                    do_delete = true;
                                 }
                             });
-                        });
+                            cancel
+                        },
+                    );
+                    if resp.inner || resp.should_close() {
+                        keep = false;
+                    }
                     if do_delete {
+                        keep = false;
                         self.flush();
-                        let removed = if let Some(ref mut p) = self.project {
-                            p.delete_class(*idx)
-                        } else {
-                            0
-                        };
+                        let mut removed = 0;
+                        if let Some(ref mut p) = self.project {
+                            self.class_undo = Some(ClassUndo {
+                                idx,
+                                classes: p.classes.clone(),
+                                annotations: p.annotations.clone(),
+                                current_class: self.canvas.current_class,
+                            });
+                            removed = p.delete_class(idx);
+                        }
                         self.canvas.clipboard.clear();
                         if let Some(ref p) = self.project {
                             self.canvas.current_class =
                                 self.canvas.current_class.min(p.classes.len().saturating_sub(1));
                         }
                         self.reload_current(ctx);
-                        self.info_dialog =
-                            Some(("刪除類別".to_string(), format!("已刪除 {removed} 個框")));
+                        next_modal = Some(ClassModal::Deleted {
+                            name: cname,
+                            removed,
+                        });
+                    }
+                }
+                ClassModal::Deleted { name, removed } => {
+                    let mut undo = false;
+                    let mut close = false;
+                    // Plain Window (not Modal) so a stray click outside doesn't discard the undo.
+                    egui::Window::new("已刪除類別")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.label(format!("已刪除類別「{name}」及 {removed} 個框。"));
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("↶ 復原刪除").clicked() {
+                                    undo = true;
+                                }
+                                if ui.button("確定").clicked()
+                                    || ui.input(|i| i.key_pressed(Key::Escape))
+                                {
+                                    close = true;
+                                }
+                            });
+                        });
+                    if undo {
+                        keep = false;
+                        self.flush();
+                        if let (Some(u), Some(p)) = (self.class_undo.take(), self.project.as_mut()) {
+                            p.restore_class_snapshot(u.idx, u.classes, u.annotations);
+                            self.canvas.current_class = u.current_class;
+                        }
+                        self.canvas.clipboard.clear();
+                        self.reload_current(ctx);
+                        self.set_status(ctx, format!("已復原類別「{name}」"), 4.0);
+                    } else if close {
+                        keep = false;
+                        self.class_undo = None;
                     }
                 }
             }
-            if keep {
+            if let Some(n) = next_modal {
+                self.class_modal = Some(n);
+            } else if keep {
                 self.class_modal = Some(modal);
             }
         }
