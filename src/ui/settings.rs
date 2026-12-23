@@ -8,6 +8,8 @@ pub struct AppSettings {
     pub theme: String,
     pub label_mode: String,
     pub last_project: Option<String>,
+    /// Display-only brightness of the canvas image, -100..=100 (0 = original).
+    pub view_brightness: i32,
 }
 
 impl Default for AppSettings {
@@ -16,6 +18,7 @@ impl Default for AppSettings {
             theme: "dark".to_string(),
             label_mode: "all".to_string(),
             last_project: None,
+            view_brightness: 0,
         }
     }
 }

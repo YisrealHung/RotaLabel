@@ -525,6 +525,44 @@ impl Project {
         removed
     }
 
+    /// Undo a `delete_class(idx)` using the classes / annotations captured right before it.
+    pub fn restore_class_snapshot(
+        &mut self,
+        idx: usize,
+        classes: Vec<ClassDef>,
+        annotations: HashMap<String, ImageAnnotations>,
+    ) {
+        self.classes = classes;
+        self.annotations = annotations;
+        self.save_meta();
+        // Only images that delete_class touched (had a box with cls >= idx) need rewriting.
+        let names = self.images.clone();
+        for name in names {
+            let touched = self
+                .annotations
+                .get(&name)
+                .is_some_and(|ia| ia.annotations.iter().any(|a| a.cls >= idx));
+            if touched {
+                self.save_annotations(&name, false);
+            }
+        }
+        self.sync_label_files();
+    }
+
+    /// (boxes, images) using class `idx` across the whole dataset.
+    pub fn class_usage(&self, idx: usize) -> (usize, usize) {
+        let mut boxes = 0;
+        let mut imgs = 0;
+        for ia in self.annotations.values() {
+            let n = ia.annotations.iter().filter(|a| a.cls == idx).count();
+            if n > 0 {
+                boxes += n;
+                imgs += 1;
+            }
+        }
+        (boxes, imgs)
+    }
+
     pub fn label_kind_for_new_box(&self) -> BoxKind {
         if self.label_format() == YOLO_OBB {
             BoxKind::Obb

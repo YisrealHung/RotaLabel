@@ -7,19 +7,22 @@ use egui::{
 
 use crate::imageio;
 use crate::importers;
-use crate::model::BoxKind;
+use crate::model::{BoxKind, ClassDef, ImageAnnotations};
 use crate::project_io::{clean_path, Project, LABEL_FORMATS};
+use crate::ui::brightness::{adjusted_image, BRIGHTNESS_LIMIT, BRIGHTNESS_STEP};
 use crate::ui::canvas::{render_canvas, CanvasState, LabelMode, ToolMode};
 use crate::ui::fonts::install_cjk_fonts;
 use crate::ui::settings::AppSettings;
 use crate::ui::theme::{apply_theme, format_hex_color, parse_hex_color, Palette};
-use crate::ui::version_dialog::{open_folder_in_os, rgb_to_texture, VersionDialog};
+use crate::ui::version_dialog::{open_folder_in_os, VersionDialog};
 
-const HELP_ROWS: [(&str, &str); 19] = [
+const HELP_ROWS: [(&str, &str); 22] = [
     ("W", "畫 BBox（拖曳）"),
     ("E", "畫旋轉框（畫完拖黃色把手旋轉）"),
     ("V", "選取 / 編輯模式"),
     ("Ctrl + 左鍵 / 右鍵 / 雙擊", "在繪製模式下直接選取框"),
+    ("Shift + 左鍵點選 / 拖曳", "加選或取消單一框 / 框選多個框（需完整框住）"),
+    ("Ctrl+A", "全選此圖的框（可一起移動、改類別、刪除、複製）"),
     ("Z / X", "選取框逆 / 順時針旋轉 1°（Shift：15°）"),
     ("拖曳旋轉把手 + Shift", "以 15° 為單位吸附"),
     ("T", "選取框在 BBox / 旋轉框之間切換"),
@@ -34,6 +37,7 @@ const HELP_ROWS: [(&str, &str); 19] = [
     ("Ctrl + 滾輪", "縮放"),
     ("中鍵或空白鍵拖曳", "平移"),
     ("L", "切換標註顯示模式"),
+    ("[ / ] / \\", "畫面調暗 / 調亮 / 還原（只影響顯示，不改圖檔）"),
     ("Esc", "取消選取"),
 ];
 
@@ -41,7 +45,26 @@ enum ClassModal {
     Add { text: String, err: Option<String> },
     Rename { idx: usize, text: String, err: Option<String> },
     Recolor { idx: usize, color: Color32 },
-    DeleteConfirm { idx: usize },
+    DeleteConfirm {
+        idx: usize,
+        /// Boxes / images in the whole dataset that use this class.
+        n_boxes: usize,
+        n_imgs: usize,
+        /// What the user typed; must equal the class name when n_boxes > 0.
+        typed: String,
+        /// First frame: move keyboard focus into the dialog.
+        init: bool,
+    },
+    /// Shown after a class deletion; offers to undo it.
+    Deleted { name: String, removed: usize },
+}
+
+/// Everything needed to undo the last class deletion.
+struct ClassUndo {
+    idx: usize,
+    classes: Vec<ClassDef>,
+    annotations: HashMap<String, ImageAnnotations>,
+    current_class: usize,
 }
 
 struct ImportModal {
@@ -59,6 +82,8 @@ pub struct RotaLabelApp {
     current_idx: Option<usize>,
     canvas: CanvasState,
     texture: Option<TextureHandle>,
+    /// Unmodified pixels behind `texture`, kept to re-apply the view brightness.
+    source_img: Option<image::RgbImage>,
     settings: AppSettings,
     dark_theme: bool,
     pal: Palette,
@@ -71,12 +96,16 @@ pub struct RotaLabelApp {
     version_dialog: Option<VersionDialog>,
     show_help: bool,
     info_dialog: Option<(String, String)>,
+    class_undo: Option<ClassUndo>,
 }
 
 impl RotaLabelApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_folder: Option<PathBuf>) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
-        let settings = AppSettings::load();
+        let mut settings = AppSettings::load();
+        settings.view_brightness = settings
+            .view_brightness
+            .clamp(-BRIGHTNESS_LIMIT, BRIGHTNESS_LIMIT);
         let dark = settings.theme != "light";
         let pal = apply_theme(&cc.egui_ctx, dark);
         let label_mode = LabelMode::from_str(&settings.label_mode);
@@ -89,6 +118,7 @@ impl RotaLabelApp {
             current_idx: None,
             canvas,
             texture: None,
+            source_img: None,
             settings,
             dark_theme: dark,
             pal,
@@ -101,6 +131,7 @@ impl RotaLabelApp {
             version_dialog: None,
             show_help: false,
             info_dialog: None,
+            class_undo: None,
         };
 
         if let Some(dir) = initial_folder {
@@ -155,6 +186,7 @@ impl RotaLabelApp {
         };
         self.canvas.clear();
         self.texture = None;
+        self.source_img = None;
         self.current_idx = None;
         self.settings.last_project = Some(proj.root.to_string_lossy().to_string());
         self.settings.save();
@@ -208,7 +240,8 @@ impl RotaLabelApp {
         if let Some(img) = imageio::imread(&img_path) {
             let w = img.width();
             let h = img.height();
-            self.texture = Some(rgb_to_texture(ctx, "canvas_img", &img));
+            self.source_img = Some(img);
+            self.refresh_texture(ctx);
             self.canvas.load_image(w, h, anns, true);
             if let Some(ref mut p) = self.project {
                 let ia = p.get_mut(&name);
@@ -221,6 +254,7 @@ impl RotaLabelApp {
             }
         } else {
             self.texture = None;
+            self.source_img = None;
             self.canvas.load_image(0, 0, Vec::new(), false);
             self.set_status(ctx, format!("無法讀取：{name}（此圖的標註保留不變）"), 8.0);
         }
@@ -292,6 +326,27 @@ impl RotaLabelApp {
         self.set_status(ctx, format!("標註顯示：{}", mode.long_label()), 2.0);
     }
 
+    /// Rebuild the canvas texture from the source pixels at the current view brightness.
+    fn refresh_texture(&mut self, ctx: &egui::Context) {
+        self.texture = self.source_img.as_ref().map(|img| {
+            ctx.load_texture(
+                "canvas_img",
+                adjusted_image(img, self.settings.view_brightness),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+    }
+
+    fn set_view_brightness(&mut self, ctx: &egui::Context, value: i32) {
+        let value = value.clamp(-BRIGHTNESS_LIMIT, BRIGHTNESS_LIMIT);
+        if value != self.settings.view_brightness {
+            self.settings.view_brightness = value;
+            self.settings.save();
+            self.refresh_texture(ctx);
+        }
+        self.set_status(ctx, format!("畫面亮度：{value:+}（只影響顯示，不改圖檔）"), 2.0);
+    }
+
     fn toggle_theme(&mut self, ctx: &egui::Context) {
         self.dark_theme = !self.dark_theme;
         self.pal = apply_theme(ctx, self.dark_theme);
@@ -340,11 +395,13 @@ impl RotaLabelApp {
         let mut open_version = false;
         let mut do_flush = false;
         let mut do_copy = false;
+        let mut select_all = false;
         let mut paste_payload: Option<String> = None;
         let mut do_paste = false;
         let mut step_delta = 0isize;
         let mut do_fit = false;
         let mut do_cycle_labels = false;
+        let mut new_brightness: Option<i32> = None;
 
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl;
@@ -380,6 +437,10 @@ impl RotaLabelApp {
                     modified = true;
                 }
             }
+            if ctrl && i.key_pressed(Key::A) {
+                self.canvas.select_all();
+                select_all = true;
+            }
             if ctrl && i.key_pressed(Key::C) {
                 do_copy = true;
             }
@@ -408,6 +469,15 @@ impl RotaLabelApp {
                 if i.key_pressed(Key::L) {
                     do_cycle_labels = true;
                 }
+                if i.key_pressed(Key::OpenBracket) {
+                    new_brightness = Some(self.settings.view_brightness - BRIGHTNESS_STEP);
+                }
+                if i.key_pressed(Key::CloseBracket) {
+                    new_brightness = Some(self.settings.view_brightness + BRIGHTNESS_STEP);
+                }
+                if i.key_pressed(Key::Backslash) {
+                    new_brightness = Some(0);
+                }
                 if i.key_pressed(Key::Z) {
                     if self.canvas.rotate_selected(if shift { -15.0 } else { -1.0 }) {
                         modified = true;
@@ -429,9 +499,7 @@ impl RotaLabelApp {
                     }
                 }
                 if i.key_pressed(Key::Escape) {
-                    if matches!(self.canvas.drag, Some(crate::ui::canvas::DragState::Draw { .. })) {
-                        self.canvas.drag = None;
-                    } else {
+                    if !self.canvas.cancel_drag() {
                         self.canvas.select(None);
                     }
                 }
@@ -461,13 +529,16 @@ impl RotaLabelApp {
         });
 
         if do_copy {
-            self.canvas.copy_selected();
-            if !self.canvas.clipboard.is_empty() {
+            let n = self.canvas.copy_selected();
+            if n > 0 {
                 if let Ok(json) = serde_json::to_string(&self.canvas.clipboard) {
                     ctx.copy_text(json);
                 }
-                self.set_status(ctx, "已複製框", 1.5);
+                self.set_status(ctx, format!("已複製 {n} 個框"), 1.5);
             }
+        }
+        if select_all {
+            self.sync_selection_to_class();
         }
         if do_paste || paste_payload.is_some() {
             if self.canvas.clipboard.is_empty() {
@@ -480,7 +551,8 @@ impl RotaLabelApp {
             let n = self.project.as_ref().map(|p| p.classes.len()).unwrap_or(0);
             if self.canvas.paste(n) {
                 modified = true;
-                self.set_status(ctx, "已貼上框", 1.5);
+                let n = self.canvas.selection().len();
+                self.set_status(ctx, format!("已貼上 {n} 個框"), 1.5);
             }
         }
         if open_picker {
@@ -504,6 +576,9 @@ impl RotaLabelApp {
         if do_cycle_labels {
             let next = self.canvas.label_mode.cycle();
             self.set_label_mode(ctx, next);
+        }
+        if let Some(v) = new_brightness {
+            self.set_view_brightness(ctx, v);
         }
         if modified {
             self.flush();
@@ -643,6 +718,17 @@ impl RotaLabelApp {
                     }
                     ui.separator();
                     if ui
+                        .add_enabled(
+                            !self.canvas.items.is_empty(),
+                            egui::Button::new("全選框 (Ctrl+A)"),
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.canvas.select_all();
+                        self.sync_selection_to_class();
+                    }
+                    if ui
                         .selectable_label(self.canvas.mode == ToolMode::Select, "選取 (V)")
                         .clicked()
                     {
@@ -673,6 +759,18 @@ impl RotaLabelApp {
                     if ui.button("切換深色 / 淺色主題").clicked() {
                         ui.close_menu();
                         self.toggle_theme(ctx);
+                    }
+                    ui.separator();
+                    let cur = self.settings.view_brightness;
+                    for (label, value) in [
+                        ("畫面調亮 (])", cur + BRIGHTNESS_STEP),
+                        ("畫面調暗 ([)", cur - BRIGHTNESS_STEP),
+                        ("還原畫面亮度 (\\)", 0),
+                    ] {
+                        // Menu stays open so the level can be stepped repeatedly.
+                        if ui.button(label).clicked() {
+                            self.set_view_brightness(ctx, value);
+                        }
                     }
                     ui.separator();
                     ui.menu_button("標註顯示", |ui| {
@@ -775,6 +873,12 @@ impl RotaLabelApp {
                     }
                 });
 
+                // Narrow windows have no room for it; the View menu and shortcuts still work.
+                if ui.available_width() > 420.0 {
+                    ui.separator();
+                    self.ui_brightness_slider(ctx, ui);
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let gen_enabled = self.project.is_some();
                     let gen_btn = ui
@@ -811,6 +915,37 @@ impl RotaLabelApp {
                 });
             });
         });
+    }
+
+    fn ui_brightness_slider(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.label("亮度");
+        ui.spacing_mut().slider_width = 110.0;
+        let mut value = self.settings.view_brightness;
+        let resp = ui
+            .add(
+                egui::Slider::new(&mut value, -BRIGHTNESS_LIMIT..=BRIGHTNESS_LIMIT)
+                    .show_value(false),
+            )
+            .on_hover_text("調整畫面亮度，套用到所有圖片\n只影響顯示，不改圖檔與匯出結果\n[ 調暗　] 調亮　\\ 還原");
+        if value != self.settings.view_brightness {
+            self.settings.view_brightness = value;
+            self.refresh_texture(ctx);
+        }
+        // Write settings once per drag rather than on every frame of it.
+        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            self.settings.save();
+        }
+        // A focused slider would swallow the annotation shortcuts.
+        if resp.has_focus() {
+            resp.surrender_focus();
+        }
+        if ui
+            .add_enabled(value != 0, egui::Button::new(format!("{value:+}")))
+            .on_hover_text("還原原始亮度 (\\)")
+            .clicked()
+        {
+            self.set_view_brightness(ctx, 0);
+        }
     }
 
     fn ui_left_panel(&mut self, ctx: &egui::Context) {
@@ -1170,7 +1305,7 @@ impl RotaLabelApp {
                         .show_rows(ui, 32.0, n_anns, |ui, range| {
                             for i in range {
                                 let a = &self.canvas.items[i];
-                                let selected = self.canvas.selected == Some(i);
+                                let selected = self.canvas.is_selected(i);
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 32.0),
                                     egui::Sense::click(),
@@ -1307,12 +1442,32 @@ impl RotaLabelApp {
                     self.info_dialog =
                         Some(("刪除類別".to_string(), "至少需保留一個類別".to_string()));
                 } else {
-                    self.class_modal = Some(ClassModal::DeleteConfirm { idx });
+                    let (n_boxes, n_imgs) = p.class_usage(idx);
+                    // Drop focus from the panel button so a stray Enter/Space can't re-trigger it.
+                    ctx.memory_mut(|m| {
+                        if let Some(id) = m.focused() {
+                            m.surrender_focus(id);
+                        }
+                    });
+                    self.class_modal = Some(ClassModal::DeleteConfirm {
+                        idx,
+                        n_boxes,
+                        n_imgs,
+                        typed: String::new(),
+                        init: true,
+                    });
                 }
             }
         }
         if let Some(idx) = select_ann {
-            self.canvas.select(Some(idx));
+            let mods = ctx.input(|i| i.modifiers);
+            if mods.shift {
+                self.canvas.select_range_to(idx);
+            } else if mods.ctrl {
+                self.canvas.toggle_select(idx);
+            } else {
+                self.canvas.select(Some(idx));
+            }
             self.sync_selection_to_class();
         }
     }
@@ -1350,7 +1505,10 @@ impl RotaLabelApp {
                             self.canvas.img_w,
                             self.canvas.img_h
                         );
-                        if let Some(sel) = self.canvas.selected {
+                        let n_sel = self.canvas.selection().len();
+                        if n_sel > 1 {
+                            s.push_str(&format!("   ·   已選取 {n_sel} 個框"));
+                        } else if let Some(sel) = self.canvas.selected {
                             if let Some(a) = self.canvas.items.get(sel) {
                                 s.push_str(&format!(
                                     "   ·   選取 cx {:.0}  cy {:.0}  w {:.0}  h {:.0}  ∠ {:.1}°",
@@ -1384,6 +1542,7 @@ impl RotaLabelApp {
         // Class modal
         if let Some(mut modal) = self.class_modal.take() {
             let mut keep = true;
+            let mut next_modal: Option<ClassModal> = None;
             match &mut modal {
                 ClassModal::Add { text, err } => {
                     egui::Window::new("新增類別")
@@ -1489,53 +1648,146 @@ impl RotaLabelApp {
                             });
                         });
                 }
-                ClassModal::DeleteConfirm { idx } => {
+                ClassModal::DeleteConfirm {
+                    idx,
+                    n_boxes,
+                    n_imgs,
+                    typed,
+                    init,
+                } => {
+                    let idx = *idx;
                     let cname = self
                         .project
                         .as_ref()
-                        .and_then(|p| p.classes.get(*idx))
+                        .and_then(|p| p.classes.get(idx))
                         .map(|c| c.name.clone())
                         .unwrap_or_default();
+                    let need_typing = *n_boxes > 0;
+                    let first = std::mem::take(init);
+                    let warn = self.pal.warn;
+                    let muted = self.pal.muted;
                     let mut do_delete = false;
-                    egui::Window::new("刪除類別")
-                        .collapsible(false)
-                        .resizable(false)
-                        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
-                        .show(ctx, |ui| {
-                            ui.label(format!(
-                                "刪除類別「{cname}」會一併刪除所有圖片中此類別的框，且無法復原。確定嗎？"
-                            ));
-                            ui.horizontal(|ui| {
-                                if ui.button("確定刪除").clicked() {
-                                    do_delete = true;
-                                    keep = false;
+                    // Modal: blocks the rest of the UI; Esc or a click outside cancels.
+                    let resp = egui::Modal::new(egui::Id::new("delete_class_modal")).show(
+                        ctx,
+                        |ui| {
+                            ui.set_max_width(400.0);
+                            ui.heading("刪除類別");
+                            ui.add_space(6.0);
+                            if need_typing {
+                                ui.label(format!(
+                                    "類別「{cname}」目前在 {n_imgs} 張圖片中共有 {n_boxes} 個框，刪除後這些框會一併移除。"
+                                ));
+                                ui.add_space(6.0);
+                                ui.label("請輸入類別名稱以確認：");
+                                let te = ui.add(
+                                    egui::TextEdit::singleline(typed)
+                                        .hint_text(cname.as_str())
+                                        .desired_width(f32::INFINITY),
+                                );
+                                if first {
+                                    te.request_focus();
                                 }
-                                if ui.button("取消").clicked()
-                                    || ui.input(|i| i.key_pressed(Key::Escape))
-                                {
-                                    keep = false;
+                            } else {
+                                ui.label(format!("類別「{cname}」目前沒有任何框。確定要刪除嗎？"));
+                            }
+                            ui.add_space(10.0);
+                            let can_delete = !need_typing || typed.trim() == cname;
+                            let mut cancel = false;
+                            ui.horizontal(|ui| {
+                                let c = ui.button("取消");
+                                if first && !need_typing {
+                                    // Enter / Space on the default focus = cancel, never delete.
+                                    c.request_focus();
+                                }
+                                if c.clicked() {
+                                    cancel = true;
+                                }
+                                ui.add_space(16.0);
+                                let del = egui::Button::new(RichText::new("刪除").color(
+                                    if can_delete { Color32::WHITE } else { muted },
+                                ))
+                                .fill(if can_delete {
+                                    warn
+                                } else {
+                                    ui.visuals().widgets.inactive.weak_bg_fill
+                                });
+                                if ui.add_enabled(can_delete, del).clicked() {
+                                    do_delete = true;
                                 }
                             });
-                        });
+                            cancel
+                        },
+                    );
+                    if resp.inner || resp.should_close() {
+                        keep = false;
+                    }
                     if do_delete {
+                        keep = false;
                         self.flush();
-                        let removed = if let Some(ref mut p) = self.project {
-                            p.delete_class(*idx)
-                        } else {
-                            0
-                        };
+                        let mut removed = 0;
+                        if let Some(ref mut p) = self.project {
+                            self.class_undo = Some(ClassUndo {
+                                idx,
+                                classes: p.classes.clone(),
+                                annotations: p.annotations.clone(),
+                                current_class: self.canvas.current_class,
+                            });
+                            removed = p.delete_class(idx);
+                        }
                         self.canvas.clipboard.clear();
                         if let Some(ref p) = self.project {
                             self.canvas.current_class =
                                 self.canvas.current_class.min(p.classes.len().saturating_sub(1));
                         }
                         self.reload_current(ctx);
-                        self.info_dialog =
-                            Some(("刪除類別".to_string(), format!("已刪除 {removed} 個框")));
+                        next_modal = Some(ClassModal::Deleted {
+                            name: cname,
+                            removed,
+                        });
+                    }
+                }
+                ClassModal::Deleted { name, removed } => {
+                    let mut undo = false;
+                    let mut close = false;
+                    // Plain Window (not Modal) so a stray click outside doesn't discard the undo.
+                    egui::Window::new("已刪除類別")
+                        .collapsible(false)
+                        .resizable(false)
+                        .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                        .show(ctx, |ui| {
+                            ui.label(format!("已刪除類別「{name}」及 {removed} 個框。"));
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                if ui.button("↶ 復原刪除").clicked() {
+                                    undo = true;
+                                }
+                                if ui.button("確定").clicked()
+                                    || ui.input(|i| i.key_pressed(Key::Escape))
+                                {
+                                    close = true;
+                                }
+                            });
+                        });
+                    if undo {
+                        keep = false;
+                        self.flush();
+                        if let (Some(u), Some(p)) = (self.class_undo.take(), self.project.as_mut()) {
+                            p.restore_class_snapshot(u.idx, u.classes, u.annotations);
+                            self.canvas.current_class = u.current_class;
+                        }
+                        self.canvas.clipboard.clear();
+                        self.reload_current(ctx);
+                        self.set_status(ctx, format!("已復原類別「{name}」"), 4.0);
+                    } else if close {
+                        keep = false;
+                        self.class_undo = None;
                     }
                 }
             }
-            if keep {
+            if let Some(n) = next_modal {
+                self.class_modal = Some(n);
+            } else if keep {
                 self.class_modal = Some(modal);
             }
         }
