@@ -1,5 +1,7 @@
 //! Annotation canvas: zoom/pan, drawing bbox/rotated boxes, move, resize, rotate, undo.
 
+use std::collections::BTreeSet;
+
 use egui::{
     Align2, Color32, CornerRadius, CursorIcon, FontId, Key, PointerButton, Pos2, Rect, Sense,
     Shape, Stroke, TextureHandle, Vec2,
@@ -12,6 +14,8 @@ use crate::ui::theme::{color_lightness, parse_hex_color, Palette};
 pub const HANDLE_PX: f32 = 9.0;
 pub const ROT_OFFSET_PX: f32 = 28.0;
 pub const MIN_BOX: f64 = 2.0;
+/// Pointer travel (screen px) below which a marquee press is a click.
+const CLICK_PX: f64 = 4.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LabelMode {
@@ -143,10 +147,21 @@ pub enum DragState {
         end_img: [f64; 2],
     },
     Move {
+        /// The box under the pointer.
         idx: usize,
+        /// Every box being moved, `idx` included.
+        group: Vec<usize>,
         start_img: [f64; 2],
-        orig: Annotation,
         before: Vec<Annotation>,
+    },
+    /// Rubber-band selection. A press that never really moves counts as a click.
+    Marquee {
+        start_img: [f64; 2],
+        end_img: [f64; 2],
+        /// Selection to extend; empty when the marquee replaces it.
+        base: Vec<usize>,
+        /// Clicking without moving toggles the box under the pointer.
+        toggle: bool,
     },
     Resize {
         idx: usize,
@@ -174,7 +189,10 @@ pub struct CanvasState {
     pub img_w: u32,
     pub img_h: u32,
     pub items: Vec<Annotation>,
+    /// The primary selected box. Change it through `select*` so `extra_selected` follows.
     pub selected: Option<usize>,
+    /// The other selected boxes of a multi-selection.
+    pub extra_selected: BTreeSet<usize>,
     pub hovered: Option<usize>,
     pub clipboard: Vec<Annotation>,
     pub undo_stack: Vec<UndoEntry>,
@@ -199,6 +217,7 @@ impl Default for CanvasState {
             img_h: 0,
             items: Vec::new(),
             selected: None,
+            extra_selected: BTreeSet::new(),
             hovered: None,
             clipboard: Vec::new(),
             undo_stack: Vec::new(),
@@ -224,7 +243,7 @@ impl CanvasState {
         self.img_w = 0;
         self.img_h = 0;
         self.items.clear();
-        self.selected = None;
+        self.select(None);
         self.hovered = None;
         self.undo_stack.clear();
         self.undo_pos = 0;
@@ -259,13 +278,13 @@ impl CanvasState {
     }
 
     pub fn box_visible(&self, idx: usize) -> bool {
-        self.label_mode != LabelMode::Hidden || self.selected == Some(idx)
+        self.label_mode != LabelMode::Hidden || self.is_selected(idx)
     }
 
     pub fn label_visible(&self, idx: usize) -> bool {
         match self.label_mode {
             LabelMode::All => true,
-            LabelMode::Selected => self.selected == Some(idx) || self.hovered == Some(idx),
+            LabelMode::Selected => self.is_selected(idx) || self.hovered == Some(idx),
             LabelMode::None | LabelMode::Hidden => false,
         }
     }
@@ -275,7 +294,123 @@ impl CanvasState {
     }
 
     pub fn select(&mut self, idx: Option<usize>) {
+        self.extra_selected.clear();
         self.selected = idx.filter(|&i| i < self.items.len());
+    }
+
+    pub fn is_selected(&self, idx: usize) -> bool {
+        self.selected == Some(idx) || self.extra_selected.contains(&idx)
+    }
+
+    /// Indices of all selected boxes, ascending.
+    pub fn selection(&self) -> Vec<usize> {
+        (0..self.items.len()).filter(|&i| self.is_selected(i)).collect()
+    }
+
+    /// The selected box when exactly one is selected; only then are handles active.
+    pub fn single_selected(&self) -> Option<usize> {
+        self.selected.filter(|_| self.extra_selected.is_empty())
+    }
+
+    /// Replace the selection; the last valid index becomes the primary box.
+    pub fn select_many(&mut self, idxs: impl IntoIterator<Item = usize>) {
+        self.select(None);
+        for i in idxs {
+            if i < self.items.len() && !self.is_selected(i) {
+                self.toggle_select(i);
+            }
+        }
+    }
+
+    pub fn toggle_select(&mut self, idx: usize) {
+        if idx >= self.items.len() || self.extra_selected.remove(&idx) {
+            return;
+        }
+        if self.selected == Some(idx) {
+            self.selected = self.extra_selected.pop_last();
+        } else if let Some(prev) = self.selected.replace(idx) {
+            self.extra_selected.insert(prev);
+        }
+    }
+
+    /// Select everything between the primary box and `idx` (list order).
+    pub fn select_range_to(&mut self, idx: usize) {
+        let from = self.selected.unwrap_or(idx);
+        // `from` goes last so it stays primary and anchors the next range.
+        self.select_many((from.min(idx)..=from.max(idx)).filter(|&i| i != from).chain([from]));
+    }
+
+    pub fn select_all(&mut self) {
+        if matches!(self.drag, Some(DragState::Marquee { .. })) {
+            self.drag = None;
+        }
+        self.select_many(0..self.items.len());
+    }
+
+    /// Selection for operations that edit it; drops a stale primary index.
+    fn editable_selection(&mut self) -> Vec<usize> {
+        let sel = self.selection();
+        if sel.is_empty() {
+            self.select(None);
+        }
+        sel
+    }
+
+    /// Visible boxes lying completely inside the rectangle spanned by two points.
+    pub fn items_in_rect(&self, p0: [f64; 2], p1: [f64; 2]) -> Vec<usize> {
+        let (x0, x1) = (p0[0].min(p1[0]), p0[0].max(p1[0]));
+        let (y0, y1) = (p0[1].min(p1[1]), p0[1].max(p1[1]));
+        (0..self.items.len())
+            .filter(|&i| self.box_visible(i))
+            .filter(|&i| {
+                self.items[i]
+                    .corners()
+                    .iter()
+                    .all(|c| c[0] >= x0 && c[0] <= x1 && c[1] >= y0 && c[1] <= y1)
+            })
+            .collect()
+    }
+
+    fn is_click(&self, p0: [f64; 2], p1: [f64; 2]) -> bool {
+        (p1[0] - p0[0]).hypot(p1[1] - p0[1]) < CLICK_PX * self.px_per_screen_px()
+    }
+
+    /// Drag the marquee to `end`, updating the selection live.
+    pub fn update_marquee(&mut self, end: [f64; 2]) {
+        let Some(DragState::Marquee { start_img, end_img, base, .. }) = &mut self.drag else {
+            return;
+        };
+        *end_img = end;
+        let start = *start_img;
+        let mut sel = base.clone();
+        if !self.is_click(start, end) {
+            sel.extend(self.items_in_rect(start, end));
+        }
+        self.select_many(sel);
+    }
+
+    /// Move `group` from its positions in `before`. The offset is shared, so the layout is
+    /// kept; it stops where a BBox would leave the image.
+    pub fn move_group(&mut self, group: &[usize], before: &[Annotation], mut dx: f64, mut dy: f64) {
+        let (fw, fh) = (self.img_w as f64, self.img_h as f64);
+        for a in group.iter().filter_map(|&i| before.get(i)) {
+            if a.kind != BoxKind::Bbox {
+                continue;
+            }
+            // Zero always stays allowed: a box already outside must not jump.
+            if a.w <= fw {
+                dx = dx.clamp((a.w / 2.0 - a.cx).min(0.0), (fw - a.w / 2.0 - a.cx).max(0.0));
+            }
+            if a.h <= fh {
+                dy = dy.clamp((a.h / 2.0 - a.cy).min(0.0), (fh - a.h / 2.0 - a.cy).max(0.0));
+            }
+        }
+        for &i in group {
+            if let (Some(a), Some(orig)) = (self.items.get_mut(i), before.get(i)) {
+                a.cx = orig.cx + dx;
+                a.cy = orig.cy + dy;
+            }
+        }
     }
 
     pub fn can_undo(&self) -> bool {
@@ -311,7 +446,7 @@ impl CanvasState {
         self.drag = None;
         self.undo_pos -= 1;
         self.items = self.undo_stack[self.undo_pos].before.clone();
-        self.selected = None;
+        self.select(None);
         self.hovered = None;
         true
     }
@@ -323,111 +458,119 @@ impl CanvasState {
         self.drag = None;
         self.items = self.undo_stack[self.undo_pos].after.clone();
         self.undo_pos += 1;
-        self.selected = None;
+        self.select(None);
         self.hovered = None;
         true
     }
 
     pub fn delete_selected(&mut self) -> bool {
-        let Some(idx) = self.selected else {
-            return false;
-        };
-        if idx >= self.items.len() {
-            self.selected = None;
+        let sel = self.editable_selection();
+        if sel.is_empty() {
             return false;
         }
         self.drag = None;
         let before = self.items.clone();
-        self.items.remove(idx);
-        self.hovered = None;
-        if self.items.is_empty() {
-            self.selected = None;
-        } else {
-            self.selected = Some(idx.min(self.items.len() - 1));
+        for &i in sel.iter().rev() {
+            self.items.remove(i);
         }
+        self.hovered = None;
+        // Deleting one box moves on to its neighbour; after a batch nothing stays selected.
+        let next = (sel.len() == 1 && !self.items.is_empty())
+            .then(|| sel[0].min(self.items.len() - 1));
+        self.select(next);
         self.commit(before, "刪除");
         true
     }
 
-    pub fn cancel_or_delete(&mut self) -> bool {
-        if matches!(self.drag, Some(DragState::Draw { .. })) {
+    /// Abort a box being drawn or a marquee. Returns false when neither is active.
+    pub fn cancel_drag(&mut self) -> bool {
+        let active = matches!(
+            self.drag,
+            Some(DragState::Draw { .. } | DragState::Marquee { .. })
+        );
+        if active {
             self.drag = None;
+        }
+        active
+    }
+
+    pub fn cancel_or_delete(&mut self) -> bool {
+        if self.cancel_drag() {
             return false;
         }
         self.delete_selected()
     }
 
     pub fn rotate_selected(&mut self, delta: f64) -> bool {
-        let Some(idx) = self.selected else {
-            return false;
-        };
-        if idx >= self.items.len() {
-            self.selected = None;
+        let sel = self.editable_selection();
+        if sel.is_empty() {
             return false;
         }
         let before = self.items.clone();
-        let a = &mut self.items[idx];
-        if a.kind == BoxKind::Bbox {
+        for i in sel {
+            let a = &mut self.items[i];
             a.kind = BoxKind::Obb;
+            a.angle = norm180(a.angle + delta);
         }
-        a.angle = norm180(a.angle + delta);
         self.commit(before, "旋轉");
         true
     }
 
     pub fn set_selected_class(&mut self, cls: usize) -> bool {
-        let Some(idx) = self.selected else {
-            return false;
-        };
-        if idx >= self.items.len() || self.items[idx].cls == cls {
+        let mut sel = self.selection();
+        sel.retain(|&i| self.items[i].cls != cls);
+        if sel.is_empty() {
             return false;
         }
         let before = self.items.clone();
-        self.items[idx].cls = cls;
+        for i in sel {
+            self.items[i].cls = cls;
+        }
         self.commit(before, "變更類別");
         true
     }
 
     pub fn toggle_selected_kind(&mut self) -> bool {
-        let Some(idx) = self.selected else {
+        let sel = self.editable_selection();
+        let Some(primary) = self.selected.and_then(|i| self.items.get(i)) else {
             return false;
         };
-        if idx >= self.items.len() {
-            self.selected = None;
-            return false;
-        }
+        // A mixed selection ends up uniform: everything becomes what the primary turns into.
+        let to_bbox = primary.kind == BoxKind::Obb;
         let before = self.items.clone();
-        let new = if self.items[idx].kind == BoxKind::Obb {
-            self.items[idx].to_bbox()
-        } else {
-            self.items[idx].to_obb()
-        };
-        self.items[idx] = new;
+        for i in sel {
+            let a = &mut self.items[i];
+            if to_bbox && a.kind == BoxKind::Obb {
+                *a = a.to_bbox();
+            } else if !to_bbox && a.kind == BoxKind::Bbox {
+                *a = a.to_obb();
+            }
+        }
         self.commit(before, "切換框類型");
         true
     }
 
     pub fn nudge_selected(&mut self, dx: f64, dy: f64) -> bool {
-        let Some(idx) = self.selected else {
-            return false;
-        };
-        if idx >= self.items.len() {
-            self.selected = None;
+        let sel = self.editable_selection();
+        if sel.is_empty() {
             return false;
         }
         let before = self.items.clone();
-        self.items[idx].cx += dx;
-        self.items[idx].cy += dy;
+        for i in sel {
+            self.items[i].cx += dx;
+            self.items[i].cy += dy;
+        }
         self.commit(before, "移動");
         true
     }
 
-    pub fn copy_selected(&mut self) {
-        if let Some(idx) = self.selected {
-            if let Some(a) = self.items.get(idx) {
-                self.clipboard = vec![a.clone()];
-            }
+    /// Copy all selected boxes and return how many; with none, the clipboard is kept.
+    pub fn copy_selected(&mut self) -> usize {
+        let sel = self.selection();
+        if !sel.is_empty() {
+            self.clipboard = sel.iter().map(|&i| self.items[i].clone()).collect();
         }
+        sel.len()
     }
 
     pub fn paste(&mut self, num_classes: usize) -> bool {
@@ -435,16 +578,15 @@ impl CanvasState {
             return false;
         }
         let before = self.items.clone();
-        let mut last_idx = None;
+        let first = self.items.len();
         for a in &self.clipboard {
             let mut copy = a.clone();
             if copy.cls >= num_classes {
                 copy.cls = self.current_class;
             }
             self.items.push(copy);
-            last_idx = Some(self.items.len() - 1);
         }
-        self.selected = last_idx;
+        self.select_many(first..self.items.len());
         self.commit(before, "貼上");
         true
     }
@@ -566,17 +708,25 @@ impl CanvasState {
                         kind,
                     );
                     self.items.push(ann);
-                    self.selected = Some(self.items.len() - 1);
+                    self.select(Some(self.items.len() - 1));
                     self.commit(before, "新增框");
                     return true;
                 }
                 false
             }
-            DragState::Move { idx, orig, before, .. } => {
-                if let Some(cur) = self.items.get(idx) {
-                    if *cur != orig {
-                        self.commit(before, "移動");
-                        return true;
+            DragState::Move { idx, before, .. } => {
+                if self.items != before {
+                    self.commit(before, "移動");
+                    return true;
+                }
+                // A plain click on one box of a multi-selection narrows it to that box.
+                self.select(Some(idx));
+                false
+            }
+            DragState::Marquee { start_img, end_img, toggle, .. } => {
+                if toggle && self.is_click(start_img, end_img) {
+                    if let Some(hit) = self.item_at(start_img) {
+                        self.toggle_select(hit);
                     }
                 }
                 false
@@ -748,6 +898,9 @@ pub fn render_canvas(
         let middle_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Middle));
         let secondary_pressed = ui.input(|i| i.pointer.button_pressed(PointerButton::Secondary));
         let double_clicked = response.double_clicked();
+        // Shift extends the selection in every mode. Ctrl does too in select mode; in the
+        // drawing modes it keeps meaning "pick a box instead of drawing".
+        let multi = mods.shift || (mods.ctrl && state.mode == ToolMode::Select);
 
         if in_canvas {
             if let Some(pos) = pointer_pos {
@@ -759,15 +912,19 @@ pub fn render_canvas(
                         start_pan: state.pan,
                     });
                 } else if state.has_image && secondary_pressed {
-                    state.selected = state.item_at(sp);
-                } else if state.has_image && double_clicked {
+                    state.select(state.item_at(sp));
+                } else if state.has_image && double_clicked && !multi {
                     if let Some(hit) = state.item_at(sp) {
-                        state.selected = Some(hit);
+                        state.select(Some(hit));
                     }
                 } else if state.has_image && primary_pressed {
                     let mut started = false;
-                    if let Some(sel) = state.selected {
-                        if let Some(h) = state.handle_at(sel, sp) {
+                    if let Some(sel) = state.single_selected() {
+                        // Shift+rotate handle snaps to 15 degrees, so it beats multi-select.
+                        let handle = state
+                            .handle_at(sel, sp)
+                            .filter(|&h| !multi || h == HandleId::Rot);
+                        if let Some(h) = handle {
                             let orig = state.items[sel].clone();
                             let before = state.items.clone();
                             state.drag = Some(if h == HandleId::Rot {
@@ -787,24 +944,40 @@ pub fn render_canvas(
                             started = true;
                         }
                     }
+                    if !started && multi {
+                        state.drag = Some(DragState::Marquee {
+                            start_img: sp,
+                            end_img: sp,
+                            base: state.selection(),
+                            toggle: true,
+                        });
+                        started = true;
+                    }
                     if !started && (state.mode == ToolMode::Select || mods.ctrl) {
-                        let hit = state.item_at(sp);
-                        state.selected = hit;
-                        if let Some(idx) = hit {
-                            let orig = state.items[idx].clone();
-                            let before = state.items.clone();
+                        if let Some(idx) = state.item_at(sp) {
+                            if !state.is_selected(idx) {
+                                state.select(Some(idx));
+                            }
                             state.drag = Some(DragState::Move {
                                 idx,
+                                group: state.selection(),
                                 start_img: sp,
-                                orig,
-                                before,
+                                before: state.items.clone(),
+                            });
+                        } else {
+                            state.select(None);
+                            state.drag = Some(DragState::Marquee {
+                                start_img: sp,
+                                end_img: sp,
+                                base: Vec::new(),
+                                toggle: false,
                             });
                         }
                         started = true;
                     }
                     if !started {
                         let p = state.clamp(sp);
-                        state.selected = None;
+                        state.select(None);
                         state.drag = Some(DragState::Draw {
                             start_img: p,
                             end_img: p,
@@ -836,28 +1009,15 @@ pub fn render_canvas(
                         *end_img = state.clamp(sp);
                     }
                     DragState::Move {
-                        idx,
+                        group,
                         start_img,
-                        orig,
+                        before,
                         ..
                     } => {
-                        if let Some(a) = state.items.get_mut(*idx) {
-                            let dx = sp[0] - start_img[0];
-                            let dy = sp[1] - start_img[1];
-                            a.cx = orig.cx + dx;
-                            a.cy = orig.cy + dy;
-                            if a.kind == BoxKind::Bbox {
-                                let fw = state.img_w as f64;
-                                let fh = state.img_h as f64;
-                                if a.w <= fw {
-                                    a.cx = a.cx.clamp(a.w / 2.0, fw - a.w / 2.0);
-                                }
-                                if a.h <= fh {
-                                    a.cy = a.cy.clamp(a.h / 2.0, fh - a.h / 2.0);
-                                }
-                            }
-                        }
+                        state.move_group(group, before, sp[0] - start_img[0], sp[1] - start_img[1]);
                     }
+                    // Needs the drag in place; handled right below.
+                    DragState::Marquee { .. } => {}
                     DragState::Resize {
                         idx,
                         handle,
@@ -877,6 +1037,7 @@ pub fn render_canvas(
                     }
                 }
                 state.drag = Some(d);
+                state.update_marquee(sp);
                 if !still_down {
                     changed |= state.finish_drag();
                 }
@@ -901,7 +1062,7 @@ pub fn render_canvas(
                 } else {
                     CursorIcon::Grab
                 }
-            } else if let (Some(sel), Some(sp)) = (state.selected, state.cursor_img) {
+            } else if let (Some(sel), Some(sp)) = (state.single_selected(), state.cursor_img) {
                 match state.handle_at(sel, sp) {
                     Some(HandleId::Rot) => CursorIcon::PointingHand,
                     Some(h) => {
@@ -978,8 +1139,8 @@ pub fn render_canvas(
     );
 
     // Draw boxes (non-selected first, selected on top)
-    let order = (0..state.items.len()).filter(|&i| state.selected != Some(i));
-    let indices: Vec<usize> = order.chain(state.selected.into_iter()).collect();
+    let order = (0..state.items.len()).filter(|&i| !state.is_selected(i));
+    let indices: Vec<usize> = order.chain(state.selection()).collect();
 
     for i in indices {
         if i >= state.items.len() || !state.box_visible(i) {
@@ -995,7 +1156,7 @@ pub fn render_canvas(
         } else {
             parse_hex_color(&default_color(a.cls))
         };
-        let is_selected = state.selected == Some(i);
+        let is_selected = state.is_selected(i);
         let is_hovered = state.hovered == Some(i);
         let alpha = if is_selected {
             70
@@ -1056,7 +1217,7 @@ pub fn render_canvas(
             );
         }
 
-        if is_selected {
+        if state.single_selected() == Some(i) {
             let px = state.px_per_screen_px();
             if a.kind == BoxKind::Obb {
                 let (s, c) = a.angle.to_radians().sin_cos();
@@ -1105,9 +1266,24 @@ pub fn render_canvas(
         draw_dashed_rect(&painter, drect, Stroke::new(2.0_f32, col));
     }
 
+    if let Some(DragState::Marquee { start_img, end_img, .. }) = &state.drag {
+        let mrect =
+            Rect::from_two_pos(img_to_screen(*start_img, state), img_to_screen(*end_img, state));
+        let c = pal.accent;
+        painter.rect_filled(
+            mrect,
+            CornerRadius::ZERO,
+            Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 40),
+        );
+        draw_dashed_rect(&painter, mrect, Stroke::new(1.0_f32, c));
+    }
+
     // Draw crosshair in draw mode
     if state.mode != ToolMode::Select
-        && !matches!(state.drag, Some(DragState::Pan { .. }))
+        && !matches!(
+            state.drag,
+            Some(DragState::Pan { .. } | DragState::Marquee { .. })
+        )
     {
         if let Some(c) = state.cursor_img {
             if c[0] >= 0.0

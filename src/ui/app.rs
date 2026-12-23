@@ -16,11 +16,13 @@ use crate::ui::settings::AppSettings;
 use crate::ui::theme::{apply_theme, format_hex_color, parse_hex_color, Palette};
 use crate::ui::version_dialog::{open_folder_in_os, VersionDialog};
 
-const HELP_ROWS: [(&str, &str); 20] = [
+const HELP_ROWS: [(&str, &str); 22] = [
     ("W", "畫 BBox（拖曳）"),
     ("E", "畫旋轉框（畫完拖黃色把手旋轉）"),
     ("V", "選取 / 編輯模式"),
     ("Ctrl + 左鍵 / 右鍵 / 雙擊", "在繪製模式下直接選取框"),
+    ("Shift + 左鍵點選 / 拖曳", "加選或取消單一框 / 框選多個框（需完整框住）"),
+    ("Ctrl+A", "全選此圖的框（可一起移動、改類別、刪除、複製）"),
     ("Z / X", "選取框逆 / 順時針旋轉 1°（Shift：15°）"),
     ("拖曳旋轉把手 + Shift", "以 15° 為單位吸附"),
     ("T", "選取框在 BBox / 旋轉框之間切換"),
@@ -393,6 +395,7 @@ impl RotaLabelApp {
         let mut open_version = false;
         let mut do_flush = false;
         let mut do_copy = false;
+        let mut select_all = false;
         let mut paste_payload: Option<String> = None;
         let mut do_paste = false;
         let mut step_delta = 0isize;
@@ -433,6 +436,10 @@ impl RotaLabelApp {
                 if self.canvas.redo() {
                     modified = true;
                 }
+            }
+            if ctrl && i.key_pressed(Key::A) {
+                self.canvas.select_all();
+                select_all = true;
             }
             if ctrl && i.key_pressed(Key::C) {
                 do_copy = true;
@@ -492,9 +499,7 @@ impl RotaLabelApp {
                     }
                 }
                 if i.key_pressed(Key::Escape) {
-                    if matches!(self.canvas.drag, Some(crate::ui::canvas::DragState::Draw { .. })) {
-                        self.canvas.drag = None;
-                    } else {
+                    if !self.canvas.cancel_drag() {
                         self.canvas.select(None);
                     }
                 }
@@ -524,13 +529,16 @@ impl RotaLabelApp {
         });
 
         if do_copy {
-            self.canvas.copy_selected();
-            if !self.canvas.clipboard.is_empty() {
+            let n = self.canvas.copy_selected();
+            if n > 0 {
                 if let Ok(json) = serde_json::to_string(&self.canvas.clipboard) {
                     ctx.copy_text(json);
                 }
-                self.set_status(ctx, "已複製框", 1.5);
+                self.set_status(ctx, format!("已複製 {n} 個框"), 1.5);
             }
+        }
+        if select_all {
+            self.sync_selection_to_class();
         }
         if do_paste || paste_payload.is_some() {
             if self.canvas.clipboard.is_empty() {
@@ -543,7 +551,8 @@ impl RotaLabelApp {
             let n = self.project.as_ref().map(|p| p.classes.len()).unwrap_or(0);
             if self.canvas.paste(n) {
                 modified = true;
-                self.set_status(ctx, "已貼上框", 1.5);
+                let n = self.canvas.selection().len();
+                self.set_status(ctx, format!("已貼上 {n} 個框"), 1.5);
             }
         }
         if open_picker {
@@ -708,6 +717,17 @@ impl RotaLabelApp {
                         }
                     }
                     ui.separator();
+                    if ui
+                        .add_enabled(
+                            !self.canvas.items.is_empty(),
+                            egui::Button::new("全選框 (Ctrl+A)"),
+                        )
+                        .clicked()
+                    {
+                        ui.close_menu();
+                        self.canvas.select_all();
+                        self.sync_selection_to_class();
+                    }
                     if ui
                         .selectable_label(self.canvas.mode == ToolMode::Select, "選取 (V)")
                         .clicked()
@@ -1285,7 +1305,7 @@ impl RotaLabelApp {
                         .show_rows(ui, 32.0, n_anns, |ui, range| {
                             for i in range {
                                 let a = &self.canvas.items[i];
-                                let selected = self.canvas.selected == Some(i);
+                                let selected = self.canvas.is_selected(i);
                                 let (rect, resp) = ui.allocate_exact_size(
                                     Vec2::new(ui.available_width(), 32.0),
                                     egui::Sense::click(),
@@ -1440,7 +1460,14 @@ impl RotaLabelApp {
             }
         }
         if let Some(idx) = select_ann {
-            self.canvas.select(Some(idx));
+            let mods = ctx.input(|i| i.modifiers);
+            if mods.shift {
+                self.canvas.select_range_to(idx);
+            } else if mods.ctrl {
+                self.canvas.toggle_select(idx);
+            } else {
+                self.canvas.select(Some(idx));
+            }
             self.sync_selection_to_class();
         }
     }
@@ -1478,7 +1505,10 @@ impl RotaLabelApp {
                             self.canvas.img_w,
                             self.canvas.img_h
                         );
-                        if let Some(sel) = self.canvas.selected {
+                        let n_sel = self.canvas.selection().len();
+                        if n_sel > 1 {
+                            s.push_str(&format!("   ·   已選取 {n_sel} 個框"));
+                        } else if let Some(sel) = self.canvas.selected {
                             if let Some(a) = self.canvas.items.get(sel) {
                                 s.push_str(&format!(
                                     "   ·   選取 cx {:.0}  cy {:.0}  w {:.0}  h {:.0}  ∠ {:.1}°",

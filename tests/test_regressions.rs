@@ -338,3 +338,199 @@ fn test_canvas_copy_paste_and_small_dataset_parallel_determinism() {
         std::fs::read_to_string(out4.join("train/labels/a_aug3.txt")).unwrap()
     );
 }
+
+fn multi_canvas() -> CanvasState {
+    let mut c = CanvasState::default();
+    let anns = vec![
+        Annotation::new(0, 20.0, 20.0, 10.0, 10.0, 0.0, BoxKind::Bbox),
+        Annotation::new(1, 50.0, 50.0, 10.0, 10.0, 30.0, BoxKind::Obb),
+        Annotation::new(0, 80.0, 80.0, 10.0, 10.0, 0.0, BoxKind::Bbox),
+    ];
+    c.load_image(100, 100, anns, true);
+    c
+}
+
+#[test]
+fn test_multi_select_toggle_range_and_all() {
+    let mut c = multi_canvas();
+    c.select(Some(0));
+    c.toggle_select(2);
+    assert_eq!((c.selection(), c.selected), (vec![0, 2], Some(2)));
+    assert_eq!(c.single_selected(), None);
+    c.toggle_select(2);
+    assert_eq!(c.single_selected(), Some(0));
+    c.toggle_select(0);
+    assert!(c.selection().is_empty());
+    c.select(Some(2));
+    c.select_range_to(0);
+    assert_eq!((c.selection(), c.selected), (vec![0, 1, 2], Some(2)));
+    c.select_range_to(1);
+    assert_eq!(c.selection(), vec![1, 2]);
+    c.select_all();
+    assert_eq!(c.selection().len(), 3);
+    c.select(Some(1));
+    assert_eq!(c.selection(), vec![1]);
+    c.select_all();
+    c.load_image(100, 100, vec![c.items[0].clone()], true);
+    assert!(c.selection().is_empty());
+}
+
+#[test]
+fn test_multi_copy_paste_across_images() {
+    let mut c = multi_canvas();
+    let src = c.items.clone();
+    c.select_many([0, 1]);
+    assert_eq!(c.copy_selected(), 2);
+    c.load_image(100, 100, vec![src[2].clone()], true);
+    assert_eq!(c.copy_selected(), 0);
+    assert!(c.paste(2));
+    assert_eq!(c.items, vec![src[2].clone(), src[0].clone(), src[1].clone()]);
+    assert_eq!(c.selection(), vec![1, 2]);
+    assert!(c.undo());
+    assert_eq!(c.items.len(), 1);
+    assert!(c.selection().is_empty());
+}
+
+#[test]
+fn test_multi_edit_is_one_undo_step() {
+    let mut c = multi_canvas();
+    let src = c.items.clone();
+    c.select_many([0, 1]);
+    assert!(c.set_selected_class(1));
+    assert!(c.items.iter().take(2).all(|a| a.cls == 1) && c.items[2].cls == 0);
+    assert!(c.nudge_selected(1.0, 2.0));
+    assert_eq!((c.items[0].cx, c.items[1].cy, c.items[2].cx), (21.0, 52.0, 80.0));
+    assert!(c.toggle_selected_kind()); // primary is an OBB: all become BBox
+    assert!(c.items.iter().all(|a| a.kind == BoxKind::Bbox));
+    assert!(c.rotate_selected(15.0));
+    assert_eq!(c.items[0].angle, 15.0);
+    assert!(c.delete_selected());
+    assert_eq!(c.items, vec![src[2].clone()]);
+    assert!(c.selection().is_empty());
+    for _ in 0..5 {
+        assert!(c.undo());
+    }
+    assert_eq!(c.items, src);
+    assert!(!c.can_undo());
+}
+
+#[test]
+fn test_group_move_keeps_layout_at_image_edge() {
+    let mut c = multi_canvas();
+    let before = c.items.clone();
+    c.select_many([0, 2]);
+    c.drag = Some(DragState::Move {
+        idx: 0,
+        group: vec![0, 2],
+        start_img: [20.0, 20.0],
+        before: before.clone(),
+    });
+    c.move_group(&[0, 2], &before, 50.0, -5.0);
+    assert_eq!((c.items[2].cx, c.items[0].cx), (95.0, 35.0));
+    assert_eq!((c.items[2].cy, c.items[0].cy), (75.0, 15.0));
+    assert_eq!(c.items[1], before[1]);
+    assert!(c.finish_drag());
+    assert_eq!(c.selection(), vec![0, 2]);
+
+    // A click without movement narrows the selection and records nothing.
+    let n = c.undo_stack.len();
+    c.drag = Some(DragState::Move {
+        idx: 0,
+        group: vec![0, 2],
+        start_img: [35.0, 15.0],
+        before: c.items.clone(),
+    });
+    assert!(!c.finish_drag());
+    assert_eq!((c.selection(), c.undo_stack.len()), (vec![0], n));
+}
+
+#[test]
+fn test_marquee_select_and_click_toggle() {
+    let mut c = multi_canvas();
+    let start = |base: Vec<usize>, p: [f64; 2]| {
+        Some(DragState::Marquee { start_img: p, end_img: p, base, toggle: true })
+    };
+    c.drag = start(vec![2], [60.0, 60.0]);
+    c.update_marquee([40.0, 40.0]);
+    assert_eq!(c.selection(), vec![1, 2]);
+    c.update_marquee([48.0, 48.0]); // shrunk: box 1 no longer enclosed
+    assert_eq!(c.selection(), vec![2]);
+    assert!(!c.finish_drag());
+
+    c.drag = start(vec![2], [20.0, 20.0]);
+    c.update_marquee([20.0, 20.0]);
+    c.finish_drag();
+    assert_eq!(c.selection(), vec![0, 2]);
+
+    c.drag = start(vec![0, 2], [60.0, 60.0]);
+    assert!(!c.cancel_or_delete());
+    assert!(c.drag.is_none() && c.items.len() == 3);
+}
+
+/// Drives the real canvas widget with pointer events, one frame per event.
+#[test]
+fn test_canvas_pointer_multi_select() {
+    use egui::{pos2, Event, Modifiers, PointerButton, Pos2, RawInput, Rect};
+    use rotalabel::ui::canvas::{render_canvas, ToolMode};
+
+    let ctx = egui::Context::default();
+    let mut c = multi_canvas();
+    let mut time = 0.0;
+    let mut frame = |c: &mut CanvasState, mods: Modifiers, events: Vec<Event>| {
+        time += 1.0; // far apart, so clicks never merge into double clicks
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 800.0))),
+            time: Some(time),
+            modifiers: mods,
+            events,
+            ..Default::default()
+        };
+        let _ = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().frame(egui::Frame::NONE).show(ctx, |ui| {
+                render_canvas(ui, c, &[], None, &dark_palette(), false);
+            });
+        });
+    };
+    // Image is 100 px fitted into 800 px: 8 screen px per image px.
+    let at = |x: f32, y: f32| pos2(x * 8.0, y * 8.0);
+    let mut drag = |c: &mut CanvasState, mods: Modifiers, a: Pos2, b: Pos2| {
+        let button = |pos, pressed| Event::PointerButton {
+            pos,
+            button: PointerButton::Primary,
+            pressed,
+            modifiers: mods,
+        };
+        frame(c, mods, vec![Event::PointerMoved(a)]);
+        frame(c, mods, vec![button(a, true)]);
+        frame(c, mods, vec![Event::PointerMoved(b)]);
+        frame(c, mods, vec![button(b, false)]);
+    };
+    let none = Modifiers::NONE;
+
+    c.mode = ToolMode::Select;
+    drag(&mut c, none, at(5.0, 5.0), at(65.0, 65.0));
+    assert_eq!(c.selection(), vec![0, 1]);
+    drag(&mut c, Modifiers::SHIFT, at(80.0, 80.0), at(80.0, 80.0));
+    assert_eq!(c.selection(), vec![0, 1, 2]);
+    drag(&mut c, Modifiers::CTRL, at(80.0, 80.0), at(80.0, 80.0));
+    assert_eq!(c.selection(), vec![0, 1]);
+
+    drag(&mut c, none, at(20.0, 20.0), at(30.0, 25.0));
+    assert_eq!(c.selection(), vec![0, 1]);
+    assert_eq!((c.items[0].cx, c.items[0].cy), (30.0, 25.0));
+    assert_eq!((c.items[1].cx, c.items[1].cy), (60.0, 55.0));
+    assert_eq!(c.items[2].cx, 80.0);
+
+    drag(&mut c, none, at(30.0, 25.0), at(30.0, 25.0));
+    assert_eq!(c.selection(), vec![0]);
+    drag(&mut c, none, at(5.0, 90.0), at(5.0, 90.0));
+    assert!(c.selection().is_empty());
+    assert_eq!(c.undo_stack.len(), 1);
+
+    // Drawing mode: Shift+drag selects, a plain drag still draws a box.
+    c.mode = ToolMode::Bbox;
+    drag(&mut c, Modifiers::SHIFT, at(1.0, 1.0), at(99.0, 99.0));
+    assert_eq!((c.selection().len(), c.items.len()), (3, 3));
+    drag(&mut c, none, at(5.0, 60.0), at(15.0, 70.0));
+    assert_eq!((c.selection(), c.items.len()), (vec![3], 4));
+}
