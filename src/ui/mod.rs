@@ -1,4 +1,5 @@
 pub mod app;
+pub mod brightness;
 pub mod canvas;
 pub mod fonts;
 pub mod settings;

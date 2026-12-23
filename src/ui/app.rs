@@ -9,13 +9,14 @@ use crate::imageio;
 use crate::importers;
 use crate::model::{BoxKind, ClassDef, ImageAnnotations};
 use crate::project_io::{clean_path, Project, LABEL_FORMATS};
+use crate::ui::brightness::{adjusted_image, BRIGHTNESS_LIMIT, BRIGHTNESS_STEP};
 use crate::ui::canvas::{render_canvas, CanvasState, LabelMode, ToolMode};
 use crate::ui::fonts::install_cjk_fonts;
 use crate::ui::settings::AppSettings;
 use crate::ui::theme::{apply_theme, format_hex_color, parse_hex_color, Palette};
-use crate::ui::version_dialog::{open_folder_in_os, rgb_to_texture, VersionDialog};
+use crate::ui::version_dialog::{open_folder_in_os, VersionDialog};
 
-const HELP_ROWS: [(&str, &str); 19] = [
+const HELP_ROWS: [(&str, &str); 20] = [
     ("W", "畫 BBox（拖曳）"),
     ("E", "畫旋轉框（畫完拖黃色把手旋轉）"),
     ("V", "選取 / 編輯模式"),
@@ -34,6 +35,7 @@ const HELP_ROWS: [(&str, &str); 19] = [
     ("Ctrl + 滾輪", "縮放"),
     ("中鍵或空白鍵拖曳", "平移"),
     ("L", "切換標註顯示模式"),
+    ("[ / ] / \\", "畫面調暗 / 調亮 / 還原（只影響顯示，不改圖檔）"),
     ("Esc", "取消選取"),
 ];
 
@@ -78,6 +80,8 @@ pub struct RotaLabelApp {
     current_idx: Option<usize>,
     canvas: CanvasState,
     texture: Option<TextureHandle>,
+    /// Unmodified pixels behind `texture`, kept to re-apply the view brightness.
+    source_img: Option<image::RgbImage>,
     settings: AppSettings,
     dark_theme: bool,
     pal: Palette,
@@ -96,7 +100,10 @@ pub struct RotaLabelApp {
 impl RotaLabelApp {
     pub fn new(cc: &eframe::CreationContext<'_>, initial_folder: Option<PathBuf>) -> Self {
         install_cjk_fonts(&cc.egui_ctx);
-        let settings = AppSettings::load();
+        let mut settings = AppSettings::load();
+        settings.view_brightness = settings
+            .view_brightness
+            .clamp(-BRIGHTNESS_LIMIT, BRIGHTNESS_LIMIT);
         let dark = settings.theme != "light";
         let pal = apply_theme(&cc.egui_ctx, dark);
         let label_mode = LabelMode::from_str(&settings.label_mode);
@@ -109,6 +116,7 @@ impl RotaLabelApp {
             current_idx: None,
             canvas,
             texture: None,
+            source_img: None,
             settings,
             dark_theme: dark,
             pal,
@@ -176,6 +184,7 @@ impl RotaLabelApp {
         };
         self.canvas.clear();
         self.texture = None;
+        self.source_img = None;
         self.current_idx = None;
         self.settings.last_project = Some(proj.root.to_string_lossy().to_string());
         self.settings.save();
@@ -229,7 +238,8 @@ impl RotaLabelApp {
         if let Some(img) = imageio::imread(&img_path) {
             let w = img.width();
             let h = img.height();
-            self.texture = Some(rgb_to_texture(ctx, "canvas_img", &img));
+            self.source_img = Some(img);
+            self.refresh_texture(ctx);
             self.canvas.load_image(w, h, anns, true);
             if let Some(ref mut p) = self.project {
                 let ia = p.get_mut(&name);
@@ -242,6 +252,7 @@ impl RotaLabelApp {
             }
         } else {
             self.texture = None;
+            self.source_img = None;
             self.canvas.load_image(0, 0, Vec::new(), false);
             self.set_status(ctx, format!("無法讀取：{name}（此圖的標註保留不變）"), 8.0);
         }
@@ -313,6 +324,27 @@ impl RotaLabelApp {
         self.set_status(ctx, format!("標註顯示：{}", mode.long_label()), 2.0);
     }
 
+    /// Rebuild the canvas texture from the source pixels at the current view brightness.
+    fn refresh_texture(&mut self, ctx: &egui::Context) {
+        self.texture = self.source_img.as_ref().map(|img| {
+            ctx.load_texture(
+                "canvas_img",
+                adjusted_image(img, self.settings.view_brightness),
+                egui::TextureOptions::LINEAR,
+            )
+        });
+    }
+
+    fn set_view_brightness(&mut self, ctx: &egui::Context, value: i32) {
+        let value = value.clamp(-BRIGHTNESS_LIMIT, BRIGHTNESS_LIMIT);
+        if value != self.settings.view_brightness {
+            self.settings.view_brightness = value;
+            self.settings.save();
+            self.refresh_texture(ctx);
+        }
+        self.set_status(ctx, format!("畫面亮度：{value:+}（只影響顯示，不改圖檔）"), 2.0);
+    }
+
     fn toggle_theme(&mut self, ctx: &egui::Context) {
         self.dark_theme = !self.dark_theme;
         self.pal = apply_theme(ctx, self.dark_theme);
@@ -366,6 +398,7 @@ impl RotaLabelApp {
         let mut step_delta = 0isize;
         let mut do_fit = false;
         let mut do_cycle_labels = false;
+        let mut new_brightness: Option<i32> = None;
 
         ctx.input(|i| {
             let ctrl = i.modifiers.ctrl;
@@ -428,6 +461,15 @@ impl RotaLabelApp {
                 }
                 if i.key_pressed(Key::L) {
                     do_cycle_labels = true;
+                }
+                if i.key_pressed(Key::OpenBracket) {
+                    new_brightness = Some(self.settings.view_brightness - BRIGHTNESS_STEP);
+                }
+                if i.key_pressed(Key::CloseBracket) {
+                    new_brightness = Some(self.settings.view_brightness + BRIGHTNESS_STEP);
+                }
+                if i.key_pressed(Key::Backslash) {
+                    new_brightness = Some(0);
                 }
                 if i.key_pressed(Key::Z) {
                     if self.canvas.rotate_selected(if shift { -15.0 } else { -1.0 }) {
@@ -525,6 +567,9 @@ impl RotaLabelApp {
         if do_cycle_labels {
             let next = self.canvas.label_mode.cycle();
             self.set_label_mode(ctx, next);
+        }
+        if let Some(v) = new_brightness {
+            self.set_view_brightness(ctx, v);
         }
         if modified {
             self.flush();
@@ -696,6 +741,18 @@ impl RotaLabelApp {
                         self.toggle_theme(ctx);
                     }
                     ui.separator();
+                    let cur = self.settings.view_brightness;
+                    for (label, value) in [
+                        ("畫面調亮 (])", cur + BRIGHTNESS_STEP),
+                        ("畫面調暗 ([)", cur - BRIGHTNESS_STEP),
+                        ("還原畫面亮度 (\\)", 0),
+                    ] {
+                        // Menu stays open so the level can be stepped repeatedly.
+                        if ui.button(label).clicked() {
+                            self.set_view_brightness(ctx, value);
+                        }
+                    }
+                    ui.separator();
                     ui.menu_button("標註顯示", |ui| {
                         for m in LabelMode::ALL_MODES {
                             if ui
@@ -796,6 +853,12 @@ impl RotaLabelApp {
                     }
                 });
 
+                // Narrow windows have no room for it; the View menu and shortcuts still work.
+                if ui.available_width() > 420.0 {
+                    ui.separator();
+                    self.ui_brightness_slider(ctx, ui);
+                }
+
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let gen_enabled = self.project.is_some();
                     let gen_btn = ui
@@ -832,6 +895,37 @@ impl RotaLabelApp {
                 });
             });
         });
+    }
+
+    fn ui_brightness_slider(&mut self, ctx: &egui::Context, ui: &mut egui::Ui) {
+        ui.label("亮度");
+        ui.spacing_mut().slider_width = 110.0;
+        let mut value = self.settings.view_brightness;
+        let resp = ui
+            .add(
+                egui::Slider::new(&mut value, -BRIGHTNESS_LIMIT..=BRIGHTNESS_LIMIT)
+                    .show_value(false),
+            )
+            .on_hover_text("調整畫面亮度，套用到所有圖片\n只影響顯示，不改圖檔與匯出結果\n[ 調暗　] 調亮　\\ 還原");
+        if value != self.settings.view_brightness {
+            self.settings.view_brightness = value;
+            self.refresh_texture(ctx);
+        }
+        // Write settings once per drag rather than on every frame of it.
+        if resp.drag_stopped() || (resp.changed() && !resp.dragged()) {
+            self.settings.save();
+        }
+        // A focused slider would swallow the annotation shortcuts.
+        if resp.has_focus() {
+            resp.surrender_focus();
+        }
+        if ui
+            .add_enabled(value != 0, egui::Button::new(format!("{value:+}")))
+            .on_hover_text("還原原始亮度 (\\)")
+            .clicked()
+        {
+            self.set_view_brightness(ctx, 0);
+        }
     }
 
     fn ui_left_panel(&mut self, ctx: &egui::Context) {
